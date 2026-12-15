@@ -7,8 +7,11 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class Socks5ProxyServer(
@@ -18,29 +21,45 @@ class Socks5ProxyServer(
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    private val pool: ExecutorService = Executors.newCachedThreadPool()
+    private val clientPool: ExecutorService = createBoundedPool()
+    private val relayPool: ExecutorService = createBoundedPool()
+
+    private fun createBoundedPool(): ThreadPoolExecutor =
+        ThreadPoolExecutor(
+            8, 48, 30L, TimeUnit.SECONDS,
+            ArrayBlockingQueue(64),
+            ThreadPoolExecutor.AbortPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        pool.execute {
+        Thread({
             try {
                 val bindAddr = InetAddress.getByName(config.bindHost)
                 serverSocket = ServerSocket(config.socksPort, 128, bindAddr)
                 onLog("[SOCKS5] Serveur démarré sur ${config.bindHost}:${config.socksPort}")
                 while (running.get()) {
                     val client = serverSocket?.accept() ?: break
-                    pool.execute { handleClient(client) }
+                    try {
+                        clientPool.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        try { client.close() } catch (_: Exception) {}
+                    }
                 }
             } catch (e: Exception) {
                 if (running.get()) onLog("[SOCKS5][ERREUR] ${e.message}")
             }
+        }, "Socks5Accept").apply {
+            isDaemon = true
+            start()
         }
     }
 
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
-        pool.shutdownNow()
+        clientPool.shutdownNow()
+        relayPool.shutdownNow()
     }
 
     private fun handleClient(client: Socket) {
@@ -50,6 +69,7 @@ class Socks5ProxyServer(
             return
         }
         ClientTracker.onConnect(clientIp)
+        var remote: Socket? = null
         try {
             client.tcpNoDelay = true
             client.keepAlive = true
@@ -117,29 +137,48 @@ class Socks5ProxyServer(
                 return
             }
 
-            val remote = Socket()
-            remote.tcpNoDelay = true
-            remote.keepAlive = true
-            remote.connect(InetSocketAddress(host, port), 15000)
+            val remoteSocket = Socket().apply {
+                tcpNoDelay = true
+                keepAlive = true
+                soTimeout = 30000
+                connect(InetSocketAddress(host, port), 15000)
+            }
+            remote = remoteSocket
 
             output.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0))
             output.flush()
             onLog("[SOCKS5] $host:$port ($clientIp)")
 
-            val t1 = pool.submit { pipe(input, remote.getOutputStream(), clientIp) }
-            val t2 = pool.submit { pipe(remote.getInputStream(), output, clientIp) }
-            try { t1.get() } catch (_: Exception) {}
-            try { t2.get() } catch (_: Exception) {}
-            try { remote.close() } catch (_: Exception) {}
+            val t1 = try {
+                relayPool.submit {
+                    try {
+                        pipe(input, remoteSocket.getOutputStream(), clientIp)
+                    } finally {
+                        try { remoteSocket.close() } catch (_: Exception) {}
+                        try { client.close() } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                return
+            }
+
+            try {
+                pipe(remoteSocket.getInputStream(), output, clientIp)
+            } finally {
+                try { remoteSocket.close() } catch (_: Exception) {}
+                try { client.close() } catch (_: Exception) {}
+                try { t1.get(2, TimeUnit.SECONDS) } catch (_: Exception) { t1.cancel(true) }
+            }
         } catch (_: Exception) {
         } finally {
             ClientTracker.onDisconnect(clientIp)
+            try { remote?.close() } catch (_: Exception) {}
             try { client.close() } catch (_: Exception) {}
         }
     }
 
     private fun pipe(input: InputStream, output: OutputStream, clientIp: String) {
-        val buffer = ByteArray(65536)
+        val buffer = ByteArray(16384)
         try {
             while (true) {
                 val n = input.read(buffer)
