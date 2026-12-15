@@ -9,8 +9,11 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class HttpProxyServer(
@@ -20,29 +23,45 @@ class HttpProxyServer(
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    private val pool: ExecutorService = Executors.newCachedThreadPool()
+    private val clientPool: ExecutorService = createBoundedPool()
+    private val relayPool: ExecutorService = createBoundedPool()
+
+    private fun createBoundedPool(): ThreadPoolExecutor =
+        ThreadPoolExecutor(
+            8, 48, 30L, TimeUnit.SECONDS,
+            ArrayBlockingQueue(64),
+            ThreadPoolExecutor.AbortPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        pool.execute {
+        Thread({
             try {
                 val bindAddr = InetAddress.getByName(config.bindHost)
                 serverSocket = ServerSocket(config.httpPort, 128, bindAddr)
                 onLog("[HTTP] Serveur démarré sur ${config.bindHost}:${config.httpPort} (PAC actif)")
                 while (running.get()) {
                     val client = serverSocket?.accept() ?: break
-                    pool.execute { handleClient(client) }
+                    try {
+                        clientPool.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        try { client.close() } catch (_: Exception) {}
+                    }
                 }
             } catch (e: Exception) {
                 if (running.get()) onLog("[HTTP][ERREUR] ${e.message}")
             }
+        }, "HttpAccept").apply {
+            isDaemon = true
+            start()
         }
     }
 
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
-        pool.shutdownNow()
+        clientPool.shutdownNow()
+        relayPool.shutdownNow()
     }
 
     private fun handleClient(client: Socket) {
@@ -52,12 +71,13 @@ class HttpProxyServer(
             return
         }
         ClientTracker.onConnect(clientIp)
+        var remote: Socket? = null
         try {
             client.tcpNoDelay = true
             client.keepAlive = true
             client.soTimeout = 30000
 
-            val input = BufferedInputStream(client.getInputStream(), 65536)
+            val input = BufferedInputStream(client.getInputStream(), 16384)
             val output = client.getOutputStream()
 
             val headerBytes = readHeaders(input) ?: return
@@ -109,16 +129,19 @@ class HttpProxyServer(
                     return
                 }
 
-                val remote = Socket()
-                remote.tcpNoDelay = true
-                remote.keepAlive = true
-                remote.connect(InetSocketAddress(host, port), 15000)
+                val remoteSocket = Socket().apply {
+                    tcpNoDelay = true
+                    keepAlive = true
+                    soTimeout = 30000
+                    connect(InetSocketAddress(host, port), 15000)
+                }
+                remote = remoteSocket
 
                 output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
                 output.flush()
                 onLog("[HTTPS] CONNECT $host:$port ($clientIp)")
 
-                relayBidirectional(client, input, remote, clientIp)
+                relayBidirectional(client, input, remoteSocket, clientIp)
             } else {
                 val uri = URI(target)
                 val host = uri.host ?: lines.firstOrNull { it.startsWith("Host:", true) }
@@ -132,21 +155,25 @@ class HttpProxyServer(
                     return
                 }
 
-                val remote = Socket()
-                remote.tcpNoDelay = true
-                remote.keepAlive = true
-                remote.connect(InetSocketAddress(host, port), 15000)
+                val remoteSocket = Socket().apply {
+                    tcpNoDelay = true
+                    keepAlive = true
+                    soTimeout = 30000
+                    connect(InetSocketAddress(host, port), 15000)
+                }
+                remote = remoteSocket
 
-                val remoteOut = remote.getOutputStream()
+                val remoteOut = remoteSocket.getOutputStream()
                 remoteOut.write(headerBytes)
                 remoteOut.flush()
                 onLog("[HTTP] $method $host:$port ($clientIp)")
 
-                relayBidirectional(client, input, remote, clientIp)
+                relayBidirectional(client, input, remoteSocket, clientIp)
             }
         } catch (_: Exception) {
         } finally {
             ClientTracker.onDisconnect(clientIp)
+            try { remote?.close() } catch (_: Exception) {}
             try { client.close() } catch (_: Exception) {}
         }
     }
@@ -177,15 +204,29 @@ class HttpProxyServer(
     }
 
     private fun relayBidirectional(client: Socket, clientIn: InputStream, remote: Socket, clientIp: String) {
-        val t1 = pool.submit { pipe(clientIn, remote.getOutputStream(), clientIp) }
-        val t2 = pool.submit { pipe(remote.getInputStream(), client.getOutputStream(), clientIp) }
-        try { t1.get() } catch (_: Exception) {}
-        try { t2.get() } catch (_: Exception) {}
-        try { remote.close() } catch (_: Exception) {}
+        val t1 = try {
+            relayPool.submit {
+                try {
+                    pipe(clientIn, remote.getOutputStream(), clientIp)
+                } finally {
+                    try { remote.close() } catch (_: Exception) {}
+                    try { client.close() } catch (_: Exception) {}
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            return
+        }
+        try {
+            pipe(remote.getInputStream(), client.getOutputStream(), clientIp)
+        } finally {
+            try { remote.close() } catch (_: Exception) {}
+            try { client.close() } catch (_: Exception) {}
+            try { t1.get(2, TimeUnit.SECONDS) } catch (_: Exception) { t1.cancel(true) }
+        }
     }
 
     private fun pipe(input: InputStream, output: OutputStream, clientIp: String) {
-        val buffer = ByteArray(65536)
+        val buffer = ByteArray(16384)
         try {
             while (true) {
                 val n = input.read(buffer)
