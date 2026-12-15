@@ -9,5 +9,11 @@ data class ProxyConfig(
     val authEnabled: Boolean = false,
     val username: String = "",
     val password: String = "",
-    val adBlockEnabled: Boolean = true
+    val adBlockEnabled: Boolean = true,
+    val blockSocial: Boolean = false,
+    val blockVideo: Boolean = false,
+    val privateMode: Boolean = false,
+    val dohEnabled: Boolean = false,
+    val autoStartBoot: Boolean = false,
+    val customBlockedDomains: String = ""
 )
